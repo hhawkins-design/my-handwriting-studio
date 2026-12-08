@@ -57,7 +57,9 @@ const DB_NAME = 'my-handwriting-studio';
 const DB_VERSION = 1;
 const STORE_NAME = 'glyphSamples';
 const PAGE_WIDTH = 900;
-const HANDWRITING_API_URL = 'https://api-v2.appdeploy.ai/app/my-handwriting-studio-k9wgez/api/analyze-handwriting';
+const HANDWRITING_API_URL =
+  (import.meta as ImportMeta & { env?: { VITE_HANDWRITING_API_URL?: string } }).env?.VITE_HANDWRITING_API_URL ||
+  'https://api-v2.appdeploy.ai/app/my-handwriting-studio-k9wgez/api/analyze-handwriting';
 
 const MAX_GLYPHS_PER_SCAN = 450;
 
