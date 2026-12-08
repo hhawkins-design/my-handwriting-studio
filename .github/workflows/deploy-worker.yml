@@ -12,7 +12,17 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Validate Worker bundle and configuration
+        run: npx --yes wrangler@4 deploy --dry-run --config worker/wrangler.jsonc
+
   deploy:
+    needs: validate
     if: ${{ vars.CLOUDFLARE_DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
