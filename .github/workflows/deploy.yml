@@ -27,6 +27,8 @@ jobs:
       - name: Install dependencies
         run: npm install
       - name: Build site
+        env:
+          VITE_HANDWRITING_API_URL: ${{ vars.VITE_HANDWRITING_API_URL }}
         run: npm run build
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
