@@ -536,14 +536,13 @@ function App() {
     'The quick brown fox jumps over the lazy dog.'
   );
   const [fontSize, setFontSize] = useState(42);
-  const [lineSpacing, setLineSpacing] = useState(1.48);
+  const [lineSpacing] = useState(1.48);
   const [shuffleSeed, setShuffleSeed] = useState(0);
   const [previewUrl, setPreviewUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [transcription, setTranscription] = useState('');
-  const [lastFileName, setLastFileName] = useState('');
   const [lastScanCount, setLastScanCount] = useState(0);
   const [scanConfidence, setScanConfidence] = useState<number | null>(null);
   const [retryAt, setRetryAt] = useState(0);
@@ -622,7 +621,6 @@ function App() {
     setBusy(true);
     setErrorMessage('');
     setStatus('Preparing your photo…');
-    setLastFileName(file.name);
     setTranscription('');
     lastFileRef.current = file;
     try {
