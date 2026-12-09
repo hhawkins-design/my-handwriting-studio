@@ -292,7 +292,69 @@ function cropInk(
 }
 
 
-type ReviewGlyph = GlyphSample & { reviewId: string };
+type ReviewGlyph = GlyphSample & { reviewId: string; recognitionConfidence?: number };
+
+type TesseractWorker = {
+  setParameters: (params: Record<string, string>) => Promise<void>;
+  recognize: (image: HTMLCanvasElement) => Promise<{ data: { text?: string; confidence?: number } }>;
+  terminate: () => Promise<void>;
+};
+
+type TesseractApi = {
+  createWorker: (
+    languages: string,
+    oem?: number,
+    options?: { logger?: (message: { status?: string; progress?: number }) => void }
+  ) => Promise<TesseractWorker>;
+};
+
+declare global {
+  interface Window {
+    Tesseract?: TesseractApi;
+  }
+}
+
+let tesseractScriptPromise: Promise<TesseractApi> | null = null;
+
+function loadTesseract(): Promise<TesseractApi> {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (!tesseractScriptPromise) {
+    tesseractScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
+      script.async = true;
+      script.onload = () => {
+        if (window.Tesseract) resolve(window.Tesseract);
+        else reject(new Error('The recognition engine loaded, but its browser API was unavailable.'));
+      };
+      script.onerror = () => {
+        tesseractScriptPromise = null;
+        reject(new Error('The recognition engine could not be downloaded. Check your internet connection and try again.'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return tesseractScriptPromise;
+}
+
+async function createOcrCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+  const image = new Image();
+  image.src = dataUrl;
+  await image.decode();
+  const scale = Math.max(2.5, Math.min(5, 150 / image.naturalHeight));
+  const padding = 24;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(80, Math.round(image.naturalWidth * scale + padding * 2));
+  canvas.height = Math.max(100, Math.round(image.naturalHeight * scale + padding * 2));
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Your browser could not prepare a letter for recognition.');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  const drawWidth = image.naturalWidth * scale;
+  const drawHeight = image.naturalHeight * scale;
+  context.drawImage(image, (canvas.width - drawWidth) / 2, (canvas.height - drawHeight) / 2, drawWidth, drawHeight);
+  return canvas;
+}
 
 function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
   const w = source.naturalWidth, h = source.naturalHeight;
@@ -774,7 +836,58 @@ function App() {
   }, []);
 
   const updateReviewGlyph = (reviewId: string, char: string) => {
-    setReviewGlyphs(current => current.map(item => item.reviewId === reviewId ? { ...item, char } : item));
+    setReviewGlyphs(current => current.map(item => item.reviewId === reviewId ? { ...item, char, recognitionConfidence: undefined } : item));
+  };
+
+  const autoLabelReviewGlyphs = async () => {
+    if (!reviewGlyphs.length || busy) return;
+    setBusy(true);
+    setErrorMessage('');
+    setStatus('Loading on-device letter recognition…');
+    let worker: TesseractWorker | null = null;
+    try {
+      const tesseract = await loadTesseract();
+      worker = await tesseract.createWorker('eng', 1, {
+        logger: message => {
+          if (message.status === 'loading language traineddata' && typeof message.progress === 'number') {
+            setStatus('Loading English recognition model… ' + Math.round(message.progress * 100) + '%');
+          }
+        },
+      });
+      await worker.setParameters({
+        tessedit_pageseg_mode: '10',
+        tessedit_char_whitelist: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
+        user_defined_dpi: '300',
+      });
+
+      let confidentCount = 0;
+      const recognized: ReviewGlyph[] = [];
+      for (let index = 0; index < reviewGlyphs.length; index += 1) {
+        setStatus('Recognizing letter ' + (index + 1) + ' of ' + reviewGlyphs.length + '…');
+        const item = reviewGlyphs[index];
+        const ocrCanvas = await createOcrCanvas(item.dataUrl);
+        const { data } = await worker.recognize(ocrCanvas);
+        const letters = String(data.text || '').match(/[A-Za-z]/g) || [];
+        const confidence = typeof data.confidence === 'number' ? data.confidence : 0;
+        const guess = confidence >= 55 && letters.length ? letters[0] : '';
+        if (guess) confidentCount += 1;
+        recognized.push({
+          ...item,
+          char: guess || item.char,
+          recognitionConfidence: confidence,
+        });
+      }
+      setReviewGlyphs(recognized);
+      setStatus('Recognition suggested ' + confidentCount + ' of ' + reviewGlyphs.length + ' labels. Check the guesses before saving.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Automatic recognition could not finish. Your detected samples are still available to label manually.');
+      setStatus('');
+    } finally {
+      if (worker) {
+        try { await worker.terminate(); } catch { /* Ignore cleanup errors. */ }
+      }
+      setBusy(false);
+    }
   };
 
   const removeReviewGlyph = (reviewId: string) => {
@@ -963,19 +1076,26 @@ function App() {
             <div className="review-card">
               <div className="eyebrow">REVIEW DETECTED REGIONS</div>
               <h3>{reviewGlyphs.length} possible letter regions</h3>
-              <p className="review-help">The browser can find ink shapes, but it cannot reliably read handwriting by itself. Type the character shown in each crop. Remove any crop that contains multiple letters or is not useful.</p>
+              <p className="review-help">Automatic recognition will try to identify each isolated character. It fills in confident guesses and leaves uncertain ones for you to check.</p>
+              <div className="recognition-actions">
+                <button className="upload-button" type="button" onClick={autoLabelReviewGlyphs} disabled={busy}>
+                  {busy ? 'Recognizing letters…' : 'Auto-label letters'}
+                </button>
+                <span>Only confident guesses are filled in. Please check them before saving.</span>
+              </div>
               <div className="review-grid">
                 {reviewGlyphs.map((item, index) => (
                   <div className="review-item" key={item.reviewId}>
                     <img src={item.dataUrl} alt={'Detected region ' + (index + 1)} />
-                    <input aria-label={'Character for sample ' + (index + 1)} value={item.char} maxLength={2} placeholder="a" onChange={event => updateReviewGlyph(item.reviewId, event.target.value.slice(-1))} />
+                    <input aria-label={'Character for sample ' + (index + 1)} value={item.char} maxLength={2} placeholder="a" disabled={busy} onChange={event => updateReviewGlyph(item.reviewId, event.target.value.slice(-1))} />
+                    {item.recognitionConfidence !== undefined && <small className="recognition-confidence">{item.char && item.recognitionConfidence >= 55 ? Math.round(item.recognitionConfidence) + '% guess' : 'check letter'}</small>}
                     <button type="button" aria-label="Remove region" onClick={() => removeReviewGlyph(item.reviewId)}>×</button>
                   </div>
                 ))}
               </div>
               <div className="review-actions">
                 <span>{reviewGlyphs.filter(item => Array.from(item.char.trim()).length === 1).length} labeled</span>
-                <button className="upload-button" onClick={saveReviewedGlyphs}>Save labeled samples</button>
+                <button className="upload-button" onClick={saveReviewedGlyphs} disabled={busy}>Save labeled samples</button>
               </div>
             </div>
           )}
@@ -1021,7 +1141,7 @@ function App() {
           </div>
 
           <p className="privacy-note">
-            <FileImage size={14} /> Your photo is processed on this device. Your photo and saved letter samples stay in this browser.
+            <FileImage size={14} /> Your photo and letter samples stay in this browser. The first automatic-recognition run downloads its English model; the photo itself is processed locally.
           </p>
         </aside>
 
