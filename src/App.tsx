@@ -325,39 +325,66 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
   ctx.drawImage(source, 0, 0);
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const gray = new Uint8Array(w * h);
-  const hist = new Uint32Array(256);
   for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
-    const v = Math.round(rgba[i] * .2126 + rgba[i + 1] * .7152 + rgba[i + 2] * .0722);
-    gray[p] = v; hist[v]++;
+    gray[p] = Math.round(rgba[i] * .2126 + rgba[i + 1] * .7152 + rgba[i + 2] * .0722);
   }
-  let total = 0;
-  for (let i = 0; i < 256; i++) total += hist[i] * i;
-  let paperCount = 0;
-  let paperLevel = 235;
-  const paperTarget = Math.floor(w * h * 0.9);
-  for (let i = 0; i < 256; i++) {
-    paperCount += hist[i];
-    if (paperCount >= paperTarget) { paperLevel = i; break; }
+
+  // Use local contrast rather than one global brightness threshold. A photo can
+  // contain a white desk around a gray sheet of paper; a global percentile then
+  // mistakes the entire sheet for ink. Local contrast finds pencil strokes
+  // relative to the paper immediately around each pixel.
+  const stride = w + 1;
+  const integral = new Float32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[y * w + x];
+      integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + rowSum;
+    }
   }
-  let bg = 0, sum = 0, best = -1, threshold = 155;
-  for (let i = 0; i < 256; i++) {
-    bg += hist[i];
-    if (!bg) continue;
-    const fg = w * h - bg;
-    if (!fg) break;
-    sum += i * hist[i];
-    const variance = bg * fg * (sum / bg - (total - sum) / fg) ** 2;
-    if (variance > best) { best = variance; threshold = i; }
+  const radius = Math.max(8, Math.round(Math.min(w, h) * .018));
+  const ink = new Uint8Array(w * h);
+  const columnInk = new Uint32Array(w);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - radius), y1 = Math.min(h, y + radius + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - radius), x1 = Math.min(w, x + radius + 1);
+      const area = (x1 - x0) * (y1 - y0);
+      const sum = integral[y1 * stride + x1] - integral[y0 * stride + x1]
+        - integral[y1 * stride + x0] + integral[y0 * stride + x0];
+      const localPaper = sum / area;
+      const index = y * w + x;
+      if (localPaper - gray[index] >= 13) {
+        ink[index] = 1;
+        columnInk[x]++;
+      }
+    }
   }
-  // Combine Otsu's separation with the estimated paper tone so faint
-  // gray pencil is detected instead of being mistaken for the page.
-  threshold = Math.max(105, Math.min(225, Math.max(threshold + 8, paperLevel - 30)));
+
+  // Ignore persistent vertical edges such as the dark table visible beside
+  // the sheet. They are not handwriting and otherwise join every text row.
+  const usableColumn = new Uint8Array(w);
+  let usableColumns = 0;
+  for (let x = 0; x < w; x++) {
+    if (columnInk[x] < h * .45) {
+      usableColumn[x] = 1;
+      usableColumns++;
+    }
+  }
+  if (!usableColumns) return [];
+
   const rows = new Uint32Array(h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (gray[y * w + x] < threshold) rows[y]++;
+  for (let y = 0; y < h; y++) {
+    let count = 0;
+    for (let x = 0; x < w; x++) if (usableColumn[x] && ink[y * w + x]) count++;
+    // Ignore long horizontal page edges and shadows.
+    if (count < usableColumns * .45) rows[y] = count;
+  }
+
   const lines: Array<[number, number]> = [];
   let start = -1, last = -1;
   for (let y = 0; y < h; y++) {
-    if (rows[y] >= Math.max(2, Math.floor(w * .001))) {
+    if (rows[y] >= Math.max(2, Math.floor(usableColumns * .0007))) {
       if (start < 0) start = y;
       last = y;
     } else if (start >= 0 && y - last > Math.max(3, Math.round(h * .002))) {
@@ -366,16 +393,20 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
     }
   }
   if (start >= 0 && last - start >= 4) lines.push([start, last + 1]);
+
   const result: GlyphResult[] = [];
   for (const [top, bottom] of lines) {
     const lineH = bottom - top;
     const cols = new Uint32Array(w);
-    for (let x = 0; x < w; x++) for (let y = top; y < bottom; y++) if (gray[y * w + x] < threshold) cols[x]++;
+    for (let x = 0; x < w; x++) {
+      if (!usableColumn[x]) continue;
+      for (let y = top; y < bottom; y++) if (ink[y * w + x]) cols[x]++;
+    }
     const active = Math.max(1, Math.floor(lineH * .012));
     const spans: Array<[number, number]> = [];
     let left = -1, right = -1;
     for (let x = 0; x < w; x++) {
-      if (cols[x] >= active) {
+      if (usableColumn[x] && cols[x] >= active) {
         if (left < 0) left = x;
         right = x;
       } else if (left >= 0 && x - right > Math.max(2, Math.round(lineH * .025))) {
@@ -384,6 +415,7 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
       }
     }
     if (left >= 0 && right - left >= 2) spans.push([left, right + 1]);
+
     for (const [x1, x2] of spans) {
       const pending: Array<[number, number]> = [[x1, x2]];
       while (pending.length) {
@@ -396,8 +428,6 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
           for (let x = minCut; x <= maxCut; x++) {
             if (cols[x] < lowest) { lowest = cols[x]; cut = x; }
           }
-          // Prefer a natural whitespace valley, but don't discard an entire
-          // connected word when cursive strokes leave no clean vertical gap.
           if (cut > minCut && cut < maxCut) {
             if (lowest >= lineH * .24) {
               const fallback = Math.min(b0 - 3, a0 + Math.max(4, Math.round(lineH * .78)));
