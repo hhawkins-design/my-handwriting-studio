@@ -912,14 +912,14 @@ function App() {
           {transcription && (
             <div className="readback-card">
               <div className="readback-top">
-                <span>WHAT THE READER SAW</span>
+                <span>LOCAL PHOTO PROCESSING</span>
                 {scanConfidence !== null && (
                   <span>{Math.round(scanConfidence * 100)}% confidence</span>
                 )}
               </div>
               <p>{transcription}</p>
               <div className="scan-result">
-                <strong>{lastScanCount}</strong> letter samples added
+                <strong>{lastScanCount}</strong> {reviewGlyphs.length > 0 ? 'possible regions found' : 'samples saved'}
               </div>
             </div>
           )}
