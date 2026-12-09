@@ -725,3 +725,37 @@ button:disabled {
 .review-item button{position:absolute;top:2px;right:4px;border:0;background:transparent;color:#817b72;font-size:18px;cursor:pointer}
 .review-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;color:#77716a;font-size:12px}
 @media(max-width:520px){.review-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+
+
+/* Automatic recognition controls and transparent letter previews */
+.recognition-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 0 12px;
+}
+.recognition-actions .upload-button {
+  margin-top: 0;
+}
+.recognition-actions span {
+  color: #827d73;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.review-item img {
+  background-color: #fff;
+  background-image:
+    linear-gradient(45deg, #eae8e1 25%, transparent 25%),
+    linear-gradient(-45deg, #eae8e1 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #eae8e1 75%),
+    linear-gradient(-45deg, transparent 75%, #eae8e1 75%);
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-size: 16px 16px;
+  border-radius: 5px;
+}
+.recognition-confidence {
+  color: #8b867b;
+  font-size: 9px;
+  line-height: 1;
+}
