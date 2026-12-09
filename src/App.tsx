@@ -24,6 +24,7 @@ type GlyphSample = {
   dataUrl: string;
   ratio: number;
   createdAt: number;
+  backgroundVersion?: number;
 };
 
 
@@ -89,6 +90,62 @@ async function writeSamples(samples: GlyphSample[]): Promise<void> {
   });
 }
 
+async function updateSamples(samples: GlyphSample[]): Promise<void> {
+  if (!samples.length) return;
+  const database = await openFontDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(STORE_NAME);
+    samples.forEach(sample => store.put(sample));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+async function cleanLegacySamples(samples: GlyphSample[]): Promise<GlyphSample[]> {
+  const cleaned: GlyphSample[] = [];
+  const changed: GlyphSample[] = [];
+
+  for (const sample of samples) {
+    if (sample.backgroundVersion === 2) {
+      cleaned.push(sample);
+      continue;
+    }
+    try {
+      const image = new Image();
+      image.src = sample.dataUrl;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const context = canvas.getContext('2d');
+      if (!context) {
+        cleaned.push(sample);
+        continue;
+      }
+      context.drawImage(image, 0, 0);
+      const transparent = extractTransparentInk(canvas);
+      const revised: GlyphSample = transparent
+        ? {
+            ...sample,
+            dataUrl: transparent.toDataURL('image/png'),
+            ratio: transparent.width / transparent.height,
+            backgroundVersion: 2,
+          }
+        : { ...sample, backgroundVersion: 2 };
+      cleaned.push(revised);
+      if (revised.dataUrl !== sample.dataUrl || revised.backgroundVersion !== sample.backgroundVersion) changed.push(revised);
+    } catch {
+      // Leave an unreadable legacy image intact rather than losing a saved sample.
+      cleaned.push(sample);
+    }
+  }
+
+  await updateSamples(changed);
+  return cleaned;
+}
+
 async function clearSamples(): Promise<void> {
   const database = await openFontDatabase();
   await new Promise<void>((resolve, reject) => {
@@ -136,6 +193,104 @@ function otsuThreshold(data: Uint8ClampedArray): number {
   return Math.max(85, Math.min(205, threshold));
 }
 
+function extractTransparentInk(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement | null {
+  const width = sourceCanvas.width;
+  const height = sourceCanvas.height;
+  const context = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!context || width < 2 || height < 2) return null;
+
+  const imageData = context.getImageData(0, 0, width, height);
+  const pixels = imageData.data;
+  const stride = width + 1;
+  const sums = new Float32Array((width + 1) * (height + 1));
+  const weights = new Float32Array((width + 1) * (height + 1));
+
+  // Build an alpha-weighted local brightness map. Transparent pixels do not
+  // affect the estimate, which also makes this safe to run on older PNG samples.
+  for (let y = 0; y < height; y++) {
+    let rowSum = 0;
+    let rowWeight = 0;
+    for (let x = 0; x < width; x++) {
+      const pixel = (y * width + x) * 4;
+      const alpha = pixels[pixel + 3] / 255;
+      const gray = pixels[pixel] * .2126 + pixels[pixel + 1] * .7152 + pixels[pixel + 2] * .0722;
+      rowSum += gray * alpha;
+      rowWeight += alpha;
+      const index = (y + 1) * stride + x + 1;
+      sums[index] = sums[y * stride + x + 1] + rowSum;
+      weights[index] = weights[y * stride + x + 1] + rowWeight;
+    }
+  }
+
+  // Estimate the paper from a neighborhood around each stroke. This removes
+  // paper grain, shadows, and color while retaining low-contrast pencil marks.
+  const radius = Math.max(4, Math.min(18, Math.round(Math.min(width, height) * .16)));
+  let minX = width, minY = height, maxX = -1, maxY = -1;
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height, y + radius + 1);
+    for (let x = 0; x < width; x++) {
+      const pixel = (y * width + x) * 4;
+      const originalAlpha = pixels[pixel + 3] / 255;
+      if (originalAlpha <= .02) {
+        pixels[pixel + 3] = 0;
+        continue;
+      }
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width, x + radius + 1);
+      const bottomRight = y1 * stride + x1;
+      const topRight = y0 * stride + x1;
+      const bottomLeft = y1 * stride + x0;
+      const topLeft = y0 * stride + x0;
+      const localWeight = weights[bottomRight] - weights[topRight] - weights[bottomLeft] + weights[topLeft];
+      if (localWeight < 1) {
+        pixels[pixel + 3] = 0;
+        continue;
+      }
+      const localSum = sums[bottomRight] - sums[topRight] - sums[bottomLeft] + sums[topLeft];
+      const localPaper = localSum / localWeight;
+      const gray = pixels[pixel] * .2126 + pixels[pixel + 1] * .7152 + pixels[pixel + 2] * .0722;
+      const contrast = localPaper - gray;
+
+      // A small contrast floor suppresses paper texture. The ramp keeps
+      // antialiased pencil edges soft instead of making every stroke jagged.
+      const strokeOpacity = Math.max(0, Math.min(1, (contrast - 7) / 21));
+      const alpha = Math.round(originalAlpha * strokeOpacity * 255);
+      pixels[pixel] = Math.round(gray);
+      pixels[pixel + 1] = Math.round(gray);
+      pixels[pixel + 2] = Math.round(gray);
+      pixels[pixel + 3] = alpha;
+      if (alpha > 18) {
+        const px = x;
+        const py = y;
+        minX = Math.min(minX, px);
+        minY = Math.min(minY, py);
+        maxX = Math.max(maxX, px);
+        maxY = Math.max(maxY, py);
+      }
+    }
+  }
+
+  if (maxX < 0 || maxY < 0) return null;
+  context.putImageData(imageData, 0, 0);
+
+  // Tight crop with a tiny transparent margin; no paper-colored rectangle
+  // remains around the character.
+  const pad = Math.max(1, Math.round(Math.min(width, height) * .025));
+  const left = Math.max(0, minX - pad);
+  const top = Math.max(0, minY - pad);
+  const right = Math.min(width, maxX + pad + 1);
+  const bottom = Math.min(height, maxY + pad + 1);
+  const trimmed = document.createElement('canvas');
+  trimmed.width = right - left;
+  trimmed.height = bottom - top;
+  if (trimmed.width < 2 || trimmed.height < 3) return null;
+  const trimmedContext = trimmed.getContext('2d');
+  if (!trimmedContext) return null;
+  trimmedContext.drawImage(sourceCanvas, left, top, trimmed.width, trimmed.height, 0, 0, trimmed.width, trimmed.height);
+  return trimmed;
+}
+
 function cropInk(
   source: HTMLImageElement,
   glyph: GlyphResult
@@ -147,169 +302,27 @@ function cropInk(
   const padding = 0.0045;
   const x = Math.max(0, Math.floor((rawX - padding) * source.naturalWidth));
   const y = Math.max(0, Math.floor((rawY - padding) * source.naturalHeight));
-  const right = Math.min(
-    source.naturalWidth,
-    Math.ceil((rawX + rawWidth + padding) * source.naturalWidth)
-  );
-  const bottom = Math.min(
-    source.naturalHeight,
-    Math.ceil((rawY + rawHeight + padding) * source.naturalHeight)
-  );
+  const right = Math.min(source.naturalWidth, Math.ceil((rawX + rawWidth + padding) * source.naturalWidth));
+  const bottom = Math.min(source.naturalHeight, Math.ceil((rawY + rawHeight + padding) * source.naturalHeight));
   const width = right - x;
   const height = bottom - y;
-  if (
-    width < 4 ||
-    height < 5 ||
-    width > source.naturalWidth * 0.5 ||
-    height > source.naturalHeight * 0.35
-  )
-    return null;
+  if (width < 4 || height < 5 || width > source.naturalWidth * .5 || height > source.naturalHeight * .35) return null;
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const context = canvas.getContext('2d', { willReadFrequently: true });
+  const context = canvas.getContext('2d');
   if (!context) return null;
   context.drawImage(source, x, y, width, height, 0, 0, width, height);
 
-  const imageData = context.getImageData(0, 0, width, height);
-  const histogram = new Uint32Array(256);
-  for (let i = 0; i < imageData.data.length; i += 4) {
-    const gray = Math.round(
-      imageData.data[i] * 0.2126 +
-      imageData.data[i + 1] * 0.7152 +
-      imageData.data[i + 2] * 0.0722
-    );
-    histogram[gray] += 1;
-  }
-
-  let percentileCount = 0;
-  let paperLevel = 235;
-  // Estimate the paper tone from the light end of the crop, not the median.
-  // This keeps pencil and light-gray ink visible even when most pixels are ink.
-  const targetCount = Math.floor(width * height * 0.9);
-  for (let level = 0; level < 256; level += 1) {
-    percentileCount += histogram[level];
-    if (percentileCount >= targetCount) {
-      paperLevel = level;
-      break;
-    }
-  }
-
-  // Use both Otsu and the light paper tone to avoid carrying page texture into the glyph.
-  const threshold = otsuThreshold(imageData.data);
-  // Adapt to the actual paper brightness. A fixed dark threshold erased
-  // gray pencil strokes; using the paper percentile preserves lower-contrast ink.
-  const inkThreshold = Math.max(
-    105,
-    Math.min(225, Math.max(threshold + 10, paperLevel - 30))
-  );
-  for (let i = 0; i < imageData.data.length; i += 4) {
-    const gray =
-      imageData.data[i] * 0.2126 +
-      imageData.data[i + 1] * 0.7152 +
-      imageData.data[i + 2] * 0.0722;
-    // Keep strong pen pixels solid black while preserving lighter antialiased
-    // edges so thin parts of handwritten strokes are not erased.
-    const softEdge = 24;
-    const alpha =
-      gray <= inkThreshold
-        ? 255
-        : gray < inkThreshold + softEdge
-          ? Math.round((1 - (gray - inkThreshold) / softEdge) * 255)
-          : 0;
-    imageData.data[i] = 0;
-    imageData.data[i + 1] = 0;
-    imageData.data[i + 2] = 0;
-    imageData.data[i + 3] = alpha;
-  }
-
-  // Remove tiny isolated specks while preserving detached dots and punctuation.
-  const pixelCount = width * height;
-  const visited = new Uint8Array(pixelCount);
-  const minComponentPixels = Math.max(2, Math.round(height * 0.025));
-  for (let seed = 0; seed < pixelCount; seed += 1) {
-    if (visited[seed] || imageData.data[seed * 4 + 3] <= 32) continue;
-
-    const stack = [seed];
-    const component: number[] = [];
-    visited[seed] = 1;
-    while (stack.length) {
-      const pixel = stack.pop() as number;
-      component.push(pixel);
-      const px = pixel % width;
-
-      const addNeighbor = (neighbor: number) => {
-        if (
-          neighbor >= 0 &&
-          neighbor < pixelCount &&
-          !visited[neighbor] &&
-          imageData.data[neighbor * 4 + 3] > 32
-        ) {
-          visited[neighbor] = 1;
-          stack.push(neighbor);
-        }
-      };
-
-      if (px > 0) addNeighbor(pixel - 1);
-      if (px < width - 1) addNeighbor(pixel + 1);
-      if (pixel >= width) addNeighbor(pixel - width);
-      if (pixel + width < pixelCount) addNeighbor(pixel + width);
-    }
-
-    if (component.length < minComponentPixels) {
-      component.forEach(pixel => {
-        imageData.data[pixel * 4 + 3] = 0;
-      });
-    }
-  }
-
-  let minX = width;
-  let minY = height;
-  let maxX = -1;
-  let maxY = -1;
-  for (let i = 0; i < imageData.data.length; i += 4) {
-    if (imageData.data[i + 3] <= 32) continue;
-    const pixel = i / 4;
-    const px = pixel % width;
-    const py = Math.floor(pixel / width);
-    minX = Math.min(minX, px);
-    minY = Math.min(minY, py);
-    maxX = Math.max(maxX, px);
-    maxY = Math.max(maxY, py);
-  }
-
-  if (maxX < 0 || maxY < 0) return null;
-  context.putImageData(imageData, 0, 0);
-  const pad = 2;
-  const left = Math.max(0, minX - pad);
-  const top = Math.max(0, minY - pad);
-  const trimmedWidth = Math.min(width - left, maxX - minX + pad * 2 + 1);
-  const trimmedHeight = Math.min(height - top, maxY - minY + pad * 2 + 1);
-  if (trimmedWidth < 2 || trimmedHeight < 3) return null;
-
-  const trimmed = document.createElement('canvas');
-  trimmed.width = trimmedWidth;
-  trimmed.height = trimmedHeight;
-  const trimmedContext = trimmed.getContext('2d');
-  if (!trimmedContext) return null;
-  trimmedContext.drawImage(
-    canvas,
-    left,
-    top,
-    trimmedWidth,
-    trimmedHeight,
-    0,
-    0,
-    trimmedWidth,
-    trimmedHeight
-  );
-
+  const trimmed = extractTransparentInk(canvas);
+  if (!trimmed) return null;
   return {
     char: glyph.char,
     dataUrl: trimmed.toDataURL('image/png'),
-    ratio: trimmedWidth / trimmedHeight,
+    ratio: trimmed.width / trimmed.height,
     createdAt: Date.now(),
+    backgroundVersion: 2,
   };
 }
 
@@ -541,13 +554,15 @@ async function paintHandwriting(
     // Capitals and lowercase ascenders reach the cap height. Ordinary
     // lowercase letters use a smaller x-height; descenders extend below baseline.
     const isUppercase = char !== char.toLowerCase() && char === char.toUpperCase();
-    const isAscender = 'bdfhklt'.includes(char);    const isDescender = 'gjpqy'.includes(char);
-    const height = isUppercase || isAscender
+    const isAscender = 'bdfhklt'.includes(char);
+    const isDescender = 'gjpqy'.includes(char);
+    const xHeight = fontSize * 0.64;
+    const height = isUppercase
       ? fontSize
-      : isDescender
-        ? fontSize * 0.91
-        : fontSize * 0.73;
-    const baselineOffset = isDescender ? fontSize * 0.73 : height;
+      : isAscender || isDescender
+        ? fontSize * 0.84
+        : xHeight;
+    const baselineOffset = isDescender ? xHeight : height;
     const ratio = sample
       ? sample.ratio
       : Math.max(0.25, Math.min(1.1, ctx.measureText(char).width / fontSize));
@@ -565,7 +580,7 @@ async function paintHandwriting(
       char,
       ...getCharacter(char),
     }));
-    const letterGap = fontSize * 0.025;
+    const letterGap = fontSize * 0.012;
     const wordWidth = chars.reduce(
       (total, item) => total + item.width + letterGap,
       0
@@ -684,7 +699,12 @@ function App() {
 
   useEffect(() => {
     readSamples()
-      .then(setSamples)
+      .then(async stored => {
+        const migrated = await cleanLegacySamples(stored);
+        setSamples(migrated);
+        const changedCount = migrated.filter(item => item.backgroundVersion === 2).length - stored.filter(item => item.backgroundVersion === 2).length;
+        if (changedCount > 0) setStatus('Removed paper backgrounds from ' + changedCount + ' existing samples.');
+      })
       .catch(() => {
         setErrorMessage(
           'Your browser could not open its local handwriting library. Try refreshing the page.'
