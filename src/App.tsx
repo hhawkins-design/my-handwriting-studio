@@ -57,10 +57,6 @@ const DB_NAME = 'my-handwriting-studio';
 const DB_VERSION = 1;
 const STORE_NAME = 'glyphSamples';
 const PAGE_WIDTH = 900;
-const HANDWRITING_API_URL =
-  (import.meta as ImportMeta & { env?: { VITE_HANDWRITING_API_URL?: string } }).env?.VITE_HANDWRITING_API_URL ||
-  '';
-
 const MAX_GLYPHS_PER_SCAN = 450;
 
 function openFontDatabase(): Promise<IDBDatabase> {
@@ -325,6 +321,82 @@ function cropInk(
   };
 }
 
+
+type ReviewGlyph = GlyphSample & { reviewId: string };
+
+function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
+  const w = source.naturalWidth, h = source.naturalHeight;
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Your browser could not analyze this image.');
+  ctx.drawImage(source, 0, 0);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Uint8Array(w * h);
+  const hist = new Uint32Array(256);
+  for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
+    const v = Math.round(rgba[i] * .2126 + rgba[i + 1] * .7152 + rgba[i + 2] * .0722);
+    gray[p] = v; hist[v]++;
+  }
+  let total = 0;
+  for (let i = 0; i < 256; i++) total += hist[i] * i;
+  let bg = 0, sum = 0, best = -1, threshold = 155;
+  for (let i = 0; i < 256; i++) {
+    bg += hist[i];
+    if (!bg) continue;
+    const fg = w * h - bg;
+    if (!fg) break;
+    sum += i * hist[i];
+    const variance = bg * fg * (sum / bg - (total - sum) / fg) ** 2;
+    if (variance > best) { best = variance; threshold = i; }
+  }
+  threshold = Math.max(90, Math.min(205, threshold + 8));
+  const rows = new Uint32Array(h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (gray[y * w + x] < threshold) rows[y]++;
+  const lines: Array<[number, number]> = [];
+  let start = -1, last = -1;
+  for (let y = 0; y < h; y++) {
+    if (rows[y] >= Math.max(2, Math.floor(w * .001))) {
+      if (start < 0) start = y;
+      last = y;
+    } else if (start >= 0 && y - last > Math.max(3, Math.round(h * .002))) {
+      if (last - start >= 4) lines.push([start, last + 1]);
+      start = -1;
+    }
+  }
+  if (start >= 0 && last - start >= 4) lines.push([start, last + 1]);
+  const result: GlyphResult[] = [];
+  for (const [top, bottom] of lines) {
+    const lineH = bottom - top;
+    const cols = new Uint32Array(w);
+    for (let x = 0; x < w; x++) for (let y = top; y < bottom; y++) if (gray[y * w + x] < threshold) cols[x]++;
+    const active = Math.max(1, Math.floor(lineH * .012));
+    const spans: Array<[number, number]> = [];
+    let left = -1, right = -1;
+    for (let x = 0; x < w; x++) {
+      if (cols[x] >= active) {
+        if (left < 0) left = x;
+        right = x;
+      } else if (left >= 0 && x - right > Math.max(2, Math.round(lineH * .025))) {
+        if (right - left >= 2) spans.push([left, right + 1]);
+        left = -1;
+      }
+    }
+    if (left >= 0 && right - left >= 2) spans.push([left, right + 1]);
+    for (const [x1, x2] of spans) {
+      const padX = Math.max(2, Math.round(lineH * .035));
+      const padY = Math.max(2, Math.round(lineH * .06));
+      const a = Math.max(0, x1 - padX), b = Math.min(w, x2 + padX);
+      const c = Math.max(0, top - padY), d = Math.min(h, bottom + padY);
+      if (b - a >= 4 && d - c >= 5) result.push({
+        char: '?', bbox: [a / w, c / h, (b - a) / w, (d - c) / h],
+        confidence: .5, isolatable: true
+      });
+    }
+  }
+  return result.slice(0, 160);
+}
+
 const imageCache = new Map<string, Promise<HTMLImageElement>>();
 
 function loadGlyphImage(sample: GlyphSample): Promise<HTMLImageElement> {
@@ -549,6 +621,7 @@ function App() {
   const [transcription, setTranscription] = useState('');
   const [lastScanCount, setLastScanCount] = useState(0);
   const [scanConfidence, setScanConfidence] = useState<number | null>(null);
+  const [reviewGlyphs, setReviewGlyphs] = useState<ReviewGlyph[]>([]);
   const [retryAt, setRetryAt] = useState(0);
   const [retrySeconds, setRetrySeconds] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -621,120 +694,73 @@ function App() {
     };
   }, [draft, fontSize, lineSpacing, samples, shuffleSeed]);
 
+
   const analyzePhoto = useCallback(async (file: File) => {
     setBusy(true);
     setErrorMessage('');
     setStatus('Preparing your photo…');
     setTranscription('');
+    setReviewGlyphs([]);
     lastFileRef.current = file;
     try {
       const prepared = await resizePhoto(file);
-      setPreviewUrl('data:' + prepared.mimeType + ';base64,' + prepared.data);
-      setStatus('Reading the handwriting…');
-      if (!HANDWRITING_API_URL) {
-        throw new Error(
-          'The handwriting AI is not connected yet. The GitHub website is live, but its new AI backend still needs to be deployed and connected.'
-        );
-      }
-      const response = await fetch(HANDWRITING_API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: prepared.data, mimeType: prepared.mimeType, width: prepared.width, height: prepared.height }),
-      });
-      const responseData = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const requestError = new Error((responseData as any).error || 'The handwriting reader is not connected yet.');
-        (requestError as any).status = response.status;
-        (requestError as any).response = { status: response.status, data: responseData };
-        throw requestError;
-      }
-      const result = responseData as ScanResult;
-      setRetryAt(0);
-      setTranscription(result.transcription || '');
-      setScanConfidence(
-        typeof result.overall_confidence === 'number'
-          ? result.overall_confidence
-          : null
-      );
-      setStatus('Separating the letter samples…');
-
+      const dataUrl = 'data:' + prepared.mimeType + ';base64,' + prepared.data;
+      setPreviewUrl(dataUrl);
+      setStatus('Finding handwriting lines and possible letter regions on this device…');
       const source = new Image();
-      source.src = 'data:' + prepared.mimeType + ';base64,' + prepared.data;
+      source.src = dataUrl;
       await source.decode();
-
-      const extracted: GlyphSample[] = [];
-      const lines = Array.isArray(result.lines) ? result.lines : [];
-      for (const line of lines) {
-        if (!Array.isArray(line.glyphs)) continue;
-        for (const glyph of line.glyphs) {
-          if (extracted.length >= MAX_GLYPHS_PER_SCAN) break;
-          if (
-            !glyph ||
-            typeof glyph.char !== 'string' ||
-            Array.from(glyph.char).length !== 1
-          )
-            continue;
-          if (!Array.isArray(glyph.bbox) || glyph.bbox.length !== 4) continue;
-          if (glyph.isolatable !== true) continue;
-          if (
-            typeof glyph.confidence === 'number' &&
-            glyph.confidence < 0.30
-          )
-            continue;
-          const sample = cropInk(source, glyph);
-          if (sample) extracted.push(sample);
-        }
+      const boxes = detectGlyphBoxes(source);
+      const candidates: ReviewGlyph[] = [];
+      for (const box of boxes) {
+        const sample = cropInk(source, box);
+        if (sample) candidates.push({ ...sample, char: '', reviewId: crypto.randomUUID() });
       }
-
-      if (!extracted.length) {
-        setStatus(
-          'I could read the page, but could not isolate enough individual letter shapes from this photo.'
-        );
-        setErrorMessage(
-          'Try a clear, straight-on photo with darker writing and space between words. The photo does not need special markers or a worksheet.'
-        );
-        setLastScanCount(0);
+      if (!candidates.length) {
+        setStatus('');
+        setErrorMessage('I could not find clear handwriting regions. Try a brighter, straight-on photo with darker writing and space between lines.');
         return;
       }
-
-      await writeSamples(extracted);
-      const updated = await readSamples();
-      setSamples(updated);
-      setLastScanCount(extracted.length);
-      setStatus('Your handwriting samples are ready.');
-    } catch (err: unknown) {
-      const apiError = err as {
-        message?: string;
-        status?: number;
-        response?: {
-          status?: number;
-          data?: { error?: unknown; message?: unknown };
-        };
-      };
-      const message =
-        typeof apiError.response?.data?.error === 'string'
-          ? apiError.response.data.error
-          : typeof apiError.response?.data?.message === 'string'
-            ? apiError.response.data.message
-            : apiError.message || 'The photo could not be analyzed.';
-      const statusCode = apiError.response?.status ?? apiError.status;
+      setReviewGlyphs(candidates);
+      setLastScanCount(candidates.length);
+      setTranscription('Processed locally. Check each detected region and enter the character it represents before saving.');
+      setScanConfidence(null);
+      setStatus('Found ' + candidates.length + ' possible regions. Review the labels below.');
+    } catch (err) {
       setStatus('');
-      if (statusCode === 429 || message.toLowerCase().includes('rate-limit')) {
-        setRetryAt(Date.now() + 30000);
-        setErrorMessage(
-          'The handwriting AI is temporarily rate-limited. Your photo is okay and your saved letters are safe. Wait a little, then choose Try again.'
-        );
-      } else if (message.includes('fetch') || message.includes('network')) {
-        setErrorMessage(
-          'The handwriting reader could not be reached. Check your connection and try again.'
-        );
-      } else {
-        setErrorMessage(message);
-      }
+      setErrorMessage(err instanceof Error ? err.message : 'The photo could not be processed in this browser.');
     } finally {
       setBusy(false);
     }
   }, []);
+
+  const updateReviewGlyph = (reviewId: string, char: string) => {
+    setReviewGlyphs(current => current.map(item => item.reviewId === reviewId ? { ...item, char } : item));
+  };
+
+  const removeReviewGlyph = (reviewId: string) => {
+    setReviewGlyphs(current => current.filter(item => item.reviewId !== reviewId));
+  };
+
+  const saveReviewedGlyphs = async () => {
+    const approved = reviewGlyphs
+      .filter(item => Array.from(item.char.trim()).length === 1)
+      .map(({ reviewId, ...sample }) => ({ ...sample, char: sample.char.trim() }));
+    if (!approved.length) {
+      setErrorMessage('Enter one character for at least one sample before saving.');
+      return;
+    }
+    try {
+      await writeSamples(approved);
+      setSamples(await readSamples());
+      setLastScanCount(approved.length);
+      setReviewGlyphs([]);
+      setStatus(approved.length + ' handwriting samples saved in this browser.');
+      setErrorMessage('');
+    } catch {
+      setErrorMessage('The samples could not be saved in this browser. Try again.');
+    }
+  };
 
   const handleFile = (file?: File) => {
     if (!file) return;
@@ -751,6 +777,7 @@ function App() {
     try {
       await clearSamples();
       setSamples([]);
+      setReviewGlyphs([]);
       setTranscription('');
       setLastScanCount(0);
       setScanConfidence(null);
@@ -788,9 +815,7 @@ function App() {
             <em>Type it forever.</em>
           </h1>
           <p>
-            Upload one ordinary photo of your handwriting. The reader studies
-            the page and builds a library of real letter samples for your
-            writing.
+            Upload a photo of your handwriting. Your browser finds possible letter regions, then you label the ones you want to save.
           </p>
         </div>
         <div className="intro-note">
@@ -798,7 +823,7 @@ function App() {
           <span>
             One photo in.
             <br />
-            Your handwriting out.
+            Review, label, save.
           </span>
         </div>
       </section>
@@ -894,6 +919,28 @@ function App() {
             </div>
           )}
 
+
+          {reviewGlyphs.length > 0 && (
+            <div className="review-card">
+              <div className="eyebrow">REVIEW DETECTED REGIONS</div>
+              <h3>{reviewGlyphs.length} possible letter regions</h3>
+              <p className="review-help">The browser can find ink shapes, but it cannot reliably read handwriting by itself. Type the character shown in each crop. Remove any crop that contains multiple letters or is not useful.</p>
+              <div className="review-grid">
+                {reviewGlyphs.map((item, index) => (
+                  <div className="review-item" key={item.reviewId}>
+                    <img src={item.dataUrl} alt={'Detected region ' + (index + 1)} />
+                    <input aria-label={'Character for sample ' + (index + 1)} value={item.char} maxLength={2} placeholder="a" onChange={event => updateReviewGlyph(item.reviewId, event.target.value.slice(-1))} />
+                    <button type="button" aria-label="Remove region" onClick={() => removeReviewGlyph(item.reviewId)}>×</button>
+                  </div>
+                ))}
+              </div>
+              <div className="review-actions">
+                <span>{reviewGlyphs.filter(item => Array.from(item.char.trim()).length === 1).length} labeled</span>
+                <button className="upload-button" onClick={saveReviewedGlyphs}>Save labeled samples</button>
+              </div>
+            </div>
+          )}
+
           <div className="library-card">
             <div className="library-title">
               <div>
@@ -905,7 +952,7 @@ function App() {
             <p>
               {characterCount
                 ? 'Different characters represented in your writing.'
-                : 'Your extracted letters will appear here after your first photo.'}
+                : 'Your approved letter samples will appear here after you review a photo.'}
             </p>
             {characterCount > 0 && (
               <div className="character-cloud">
@@ -935,8 +982,7 @@ function App() {
           </div>
 
           <p className="privacy-note">
-            <FileImage size={14} /> Your photo is analyzed securely. Extracted
-            letter samples stay in this browser on this device.
+            <FileImage size={14} /> Your photo is processed on this device. Your photo and saved letter samples stay in this browser.
           </p>
         </aside>
 
