@@ -185,7 +185,9 @@ function cropInk(
 
   let percentileCount = 0;
   let paperLevel = 235;
-  const targetCount = Math.floor(width * height * 0.8);
+  // Estimate the paper tone from the light end of the crop, not the median.
+  // This keeps pencil and light-gray ink visible even when most pixels are ink.
+  const targetCount = Math.floor(width * height * 0.9);
   for (let level = 0; level < 256; level += 1) {
     percentileCount += histogram[level];
     if (percentileCount >= targetCount) {
@@ -196,9 +198,11 @@ function cropInk(
 
   // Use both Otsu and the light paper tone to avoid carrying page texture into the glyph.
   const threshold = otsuThreshold(imageData.data);
+  // Adapt to the actual paper brightness. A fixed dark threshold erased
+  // gray pencil strokes; using the paper percentile preserves lower-contrast ink.
   const inkThreshold = Math.max(
     105,
-    Math.min(184, Math.min(threshold + 10, paperLevel - 48))
+    Math.min(225, Math.max(threshold + 10, paperLevel - 30))
   );
   for (let i = 0; i < imageData.data.length; i += 4) {
     const gray =
@@ -328,6 +332,13 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
   }
   let total = 0;
   for (let i = 0; i < 256; i++) total += hist[i] * i;
+  let paperCount = 0;
+  let paperLevel = 235;
+  const paperTarget = Math.floor(w * h * 0.9);
+  for (let i = 0; i < 256; i++) {
+    paperCount += hist[i];
+    if (paperCount >= paperTarget) { paperLevel = i; break; }
+  }
   let bg = 0, sum = 0, best = -1, threshold = 155;
   for (let i = 0; i < 256; i++) {
     bg += hist[i];
@@ -338,7 +349,9 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
     const variance = bg * fg * (sum / bg - (total - sum) / fg) ** 2;
     if (variance > best) { best = variance; threshold = i; }
   }
-  threshold = Math.max(90, Math.min(205, threshold + 8));
+  // Combine Otsu's separation with the estimated paper tone so faint
+  // gray pencil is detected instead of being mistaken for the page.
+  threshold = Math.max(105, Math.min(225, Math.max(threshold + 8, paperLevel - 30)));
   const rows = new Uint32Array(h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (gray[y * w + x] < threshold) rows[y]++;
   const lines: Array<[number, number]> = [];
