@@ -59,7 +59,7 @@ const STORE_NAME = 'glyphSamples';
 const PAGE_WIDTH = 900;
 const HANDWRITING_API_URL =
   (import.meta as ImportMeta & { env?: { VITE_HANDWRITING_API_URL?: string } }).env?.VITE_HANDWRITING_API_URL ||
-  'https://api-v2.appdeploy.ai/app/my-handwriting-studio-k9wgez/api/analyze-handwriting';
+  '';
 
 const MAX_GLYPHS_PER_SCAN = 450;
 
@@ -631,6 +631,11 @@ function App() {
       const prepared = await resizePhoto(file);
       setPreviewUrl('data:' + prepared.mimeType + ';base64,' + prepared.data);
       setStatus('Reading the handwriting…');
+      if (!HANDWRITING_API_URL) {
+        throw new Error(
+          'The handwriting AI is not connected yet. The GitHub website is live, but its new AI backend still needs to be deployed and connected.'
+        );
+      }
       const response = await fetch(HANDWRITING_API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
