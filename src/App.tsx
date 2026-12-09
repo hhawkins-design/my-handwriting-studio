@@ -158,41 +158,6 @@ async function clearSamples(): Promise<void> {
   });
 }
 
-function otsuThreshold(data: Uint8ClampedArray): number {
-  const histogram = new Array<number>(256).fill(0);
-  const pixels = data.length / 4;
-  let total = 0;
-  for (let i = 0; i < data.length; i += 4) {
-    const gray = Math.round(
-      data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722
-    );
-    histogram[gray] += 1;
-    total += gray;
-  }
-  let backgroundWeight = 0;
-  let backgroundSum = 0;
-  let bestVariance = -1;
-  let threshold = 150;
-  for (let i = 0; i < 256; i += 1) {
-    backgroundWeight += histogram[i];
-    if (backgroundWeight === 0) continue;
-    const foregroundWeight = pixels - backgroundWeight;
-    if (foregroundWeight === 0) break;
-    backgroundSum += i * histogram[i];
-    const backgroundMean = backgroundSum / backgroundWeight;
-    const foregroundMean = (total - backgroundSum) / foregroundWeight;
-    const variance =
-      backgroundWeight *
-      foregroundWeight *
-      (backgroundMean - foregroundMean) ** 2;
-    if (variance > bestVariance) {
-      bestVariance = variance;
-      threshold = i;
-    }
-  }
-  return Math.max(85, Math.min(205, threshold));
-}
-
 function extractTransparentInk(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement | null {
   const width = sourceCanvas.width;
   const height = sourceCanvas.height;
