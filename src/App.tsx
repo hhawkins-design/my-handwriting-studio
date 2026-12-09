@@ -18,17 +18,6 @@ type GlyphResult = {
   isolatable: boolean;
 };
 
-type HandwritingLine = {
-  text: string;
-  glyphs: GlyphResult[];
-};
-
-type ScanResult = {
-  transcription: string;
-  overall_confidence: number;
-  lines: HandwritingLine[];
-};
-
 type GlyphSample = {
   id?: number;
   char: string;
@@ -57,7 +46,6 @@ const DB_NAME = 'my-handwriting-studio';
 const DB_VERSION = 1;
 const STORE_NAME = 'glyphSamples';
 const PAGE_WIDTH = 900;
-const MAX_GLYPHS_PER_SCAN = 450;
 
 function openFontDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -384,14 +372,31 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
     }
     if (left >= 0 && right - left >= 2) spans.push([left, right + 1]);
     for (const [x1, x2] of spans) {
-      const padX = Math.max(2, Math.round(lineH * .035));
-      const padY = Math.max(2, Math.round(lineH * .06));
-      const a = Math.max(0, x1 - padX), b = Math.min(w, x2 + padX);
-      const c = Math.max(0, top - padY), d = Math.min(h, bottom + padY);
-      if (b - a >= 4 && d - c >= 5) result.push({
-        char: '?', bbox: [a / w, c / h, (b - a) / w, (d - c) / h],
-        confidence: .5, isolatable: true
-      });
+      const pending: Array<[number, number]> = [[x1, x2]];
+      while (pending.length) {
+        const [a0, b0] = pending.pop()!;
+        const spanWidth = b0 - a0;
+        if (spanWidth > lineH * 1.25) {
+          const minCut = a0 + Math.max(3, Math.floor(lineH * .28));
+          const maxCut = Math.min(b0 - 3, a0 + Math.floor(lineH * .92));
+          let cut = -1, lowest = Infinity;
+          for (let x = minCut; x <= maxCut; x++) {
+            if (cols[x] < lowest) { lowest = cols[x]; cut = x; }
+          }
+          if (cut > minCut && cut < maxCut && lowest < lineH * .24) {
+            pending.push([a0, cut], [cut + 1, b0]);
+            continue;
+          }
+        }
+        const padX = Math.max(2, Math.round(lineH * .035));
+        const padY = Math.max(2, Math.round(lineH * .06));
+        const a = Math.max(0, a0 - padX), b = Math.min(w, b0 + padX);
+        const c = Math.max(0, top - padY), d = Math.min(h, bottom + padY);
+        if (b - a >= 4 && d - c >= 5) result.push({
+          char: '?', bbox: [a / w, c / h, (b - a) / w, (d - c) / h],
+          confidence: .5, isolatable: true
+        });
+      }
     }
   }
   return result.slice(0, 160);
