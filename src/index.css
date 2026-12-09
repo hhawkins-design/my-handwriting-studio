@@ -501,7 +501,8 @@ button:disabled {
   border: 0;
   outline: none;
   background: transparent;
-  color: #35352e;
+  color: #000000;
+  caret-color: #000000;
   font-family: Georgia, serif;
   font-size: 17px;
   line-height: 1.5;
