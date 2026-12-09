@@ -384,15 +384,15 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
   const lines: Array<[number, number]> = [];
   let start = -1, last = -1;
   for (let y = 0; y < h; y++) {
-    if (rows[y] >= Math.max(2, Math.floor(usableColumns * .0007))) {
+    if (rows[y] >= Math.max(8, Math.floor(usableColumns * .005))) {
       if (start < 0) start = y;
       last = y;
     } else if (start >= 0 && y - last > Math.max(3, Math.round(h * .002))) {
-      if (last - start >= 4) lines.push([start, last + 1]);
+      if (last - start >= 18) lines.push([start, last + 1]);
       start = -1;
     }
   }
-  if (start >= 0 && last - start >= 4) lines.push([start, last + 1]);
+  if (start >= 0 && last - start >= 18) lines.push([start, last + 1]);
 
   const result: GlyphResult[] = [];
   for (const [top, bottom] of lines) {
