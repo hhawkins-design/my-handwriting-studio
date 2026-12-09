@@ -383,7 +383,13 @@ function detectGlyphBoxes(source: HTMLImageElement): GlyphResult[] {
           for (let x = minCut; x <= maxCut; x++) {
             if (cols[x] < lowest) { lowest = cols[x]; cut = x; }
           }
-          if (cut > minCut && cut < maxCut && lowest < lineH * .24) {
+          // Prefer a natural whitespace valley, but don't discard an entire
+          // connected word when cursive strokes leave no clean vertical gap.
+          if (cut > minCut && cut < maxCut) {
+            if (lowest >= lineH * .24) {
+              const fallback = Math.min(b0 - 3, a0 + Math.max(4, Math.round(lineH * .78)));
+              if (fallback > a0 + 2 && fallback < b0 - 2) cut = fallback;
+            }
             pending.push([a0, cut], [cut + 1, b0]);
             continue;
           }
