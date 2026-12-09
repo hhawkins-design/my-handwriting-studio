@@ -607,7 +607,9 @@ async function paintHandwriting(
       char,
       ...getCharacter(char),
     }));
-    const letterGap = fontSize * 0.012;
+    // Tight but positive spacing: the isolated samples should read as a word
+    // without touching neighboring strokes.
+    const letterGap = Math.max(0.35, fontSize * 0.0065);
     const wordWidth = chars.reduce(
       (total, item) => total + item.width + letterGap,
       0
@@ -679,12 +681,13 @@ async function paintHandwriting(
   draw.imageSmoothingQuality = 'high';
 
   placements.forEach(item => {
-    const variation = (((item.index * 19) % 7) - 3) * 0.35;
-    const rotation = (((item.index * 13) % 5) - 2) * 0.003;
+    // Keep every glyph anchored to the same invisible baseline. Natural
+    // variation is horizontal rotation only, never a random vertical shift.
+    const rotation = (((item.index * 13) % 5) - 2) * 0.002;
     draw.save();
     draw.translate(
       item.x + item.width / 2,
-      item.baseline + variation
+      item.baseline
     );
     draw.rotate(rotation);
     if (item.image) {
