@@ -555,9 +555,17 @@ async function paintHandwriting(
     const blackContext = blackCanvas.getContext('2d');
     if (!blackContext) continue;
     blackContext.drawImage(sourceImage, 0, 0);
-    blackContext.globalCompositeOperation = 'source-in';
-    blackContext.fillStyle = '#000000';
-    blackContext.fillRect(0, 0, blackCanvas.width, blackCanvas.height);
+    // Force every visible stroke pixel to pure black while preserving its
+    // original alpha channel, so antialiased edges and transparency remain.
+    const pixels = blackContext.getImageData(0, 0, blackCanvas.width, blackCanvas.height);
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      if (pixels.data[i + 3] > 0) {
+        pixels.data[i] = 0;
+        pixels.data[i + 1] = 0;
+        pixels.data[i + 2] = 0;
+      }
+    }
+    blackContext.putImageData(pixels, 0, 0);
     blackImages.set(sample, blackCanvas);
   }
 
@@ -699,15 +707,13 @@ async function paintHandwriting(
   draw.imageSmoothingQuality = 'high';
 
   placements.forEach(item => {
-    // Keep every glyph anchored to the same invisible baseline. Natural
-    // variation is horizontal rotation only, never a random vertical shift.
-    const rotation = (((item.index * 13) % 5) - 2) * 0.002;
+    // Place every glyph on the exact same baseline. No per-letter rotation
+    // or vertical jitter: this keeps the writing line clean and level.
     draw.save();
     draw.translate(
       item.x + item.width / 2,
       item.baseline
     );
-    draw.rotate(rotation);
     if (item.image) {
       draw.drawImage(
         item.image,
