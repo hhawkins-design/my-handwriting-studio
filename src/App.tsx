@@ -543,6 +543,24 @@ async function paintHandwriting(
     })
   );
 
+  // Recolor only the rendered copies of saved glyphs to solid black.
+  // The original saved samples remain unchanged in the user's library.
+  const blackImages = new Map<GlyphSample, HTMLCanvasElement>();
+  for (const sample of samples) {
+    const sourceImage = images.get(sample);
+    if (!sourceImage) continue;
+    const blackCanvas = document.createElement('canvas');
+    blackCanvas.width = sourceImage.naturalWidth;
+    blackCanvas.height = sourceImage.naturalHeight;
+    const blackContext = blackCanvas.getContext('2d');
+    if (!blackContext) continue;
+    blackContext.drawImage(sourceImage, 0, 0);
+    blackContext.globalCompositeOperation = 'source-in';
+    blackContext.fillStyle = '#000000';
+    blackContext.fillRect(0, 0, blackCanvas.width, blackCanvas.height);
+    blackImages.set(sample, blackCanvas);
+  }
+
   const margin = 58;
   const maxWidth = PAGE_WIDTH - margin * 2;
   const lineHeight = fontSize * lineSpacing;
@@ -554,7 +572,7 @@ async function paintHandwriting(
 
   type Placement = {
     char: string;
-    image?: HTMLImageElement;
+    image?: HTMLCanvasElement;
     x: number;
     baseline: number;
     width: number;
@@ -576,7 +594,7 @@ async function paintHandwriting(
             stableChoiceIndex(char, characterIndex, list.length, shuffleSeed)
           ]
         : undefined;
-    const imageForChar = sample ? images.get(sample) : undefined;
+    const imageForChar = sample ? blackImages.get(sample) : undefined;
 
     // Capitals and lowercase ascenders reach the cap height. Ordinary
     // lowercase letters use a smaller x-height; descenders extend below baseline.
@@ -609,7 +627,7 @@ async function paintHandwriting(
     }));
     // Tight but positive spacing: the isolated samples should read as a word
     // without touching neighboring strokes.
-    const letterGap = Math.max(0.35, fontSize * 0.0065);
+    const letterGap = Math.max(0.25, fontSize * 0.004);
     const wordWidth = chars.reduce(
       (total, item) => total + item.width + letterGap,
       0
